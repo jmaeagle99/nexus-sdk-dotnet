@@ -61,29 +61,66 @@ namespace NexusRpc.Handlers
         /// </summary>
         /// <param name="instance">Instance of service handler class.</param>
         /// <returns>Service handler instance.</returns>
-        public static ServiceHandlerInstance FromInstance(object instance)
+        public static ServiceHandlerInstance FromInstance(object instance) =>
+            FromInstance(instance, Enumerable.Empty<IMethodExtension>());
+
+        /// <summary>
+        /// Create a service handler instance from an instance of a class with a
+        /// <see cref="NexusServiceHandlerAttribute"/> attribute, using the provided method extensions to
+        /// extract operation handlers. This is the primary way to create a service instance.
+        /// </summary>
+        /// <param name="instance">Instance of service handler class.</param>
+        /// <param name="methodExtensions">Method extensions to use to extract operation handlers.</param>
+        /// <returns>Service handler instance.</returns>
+        public static ServiceHandlerInstance FromInstance(object instance, IEnumerable<IMethodExtension> methodExtensions)
         {
             // Make sure the attribute is on the declaring type of the instance
             var handlerAttr = instance.GetType().GetCustomAttribute<NexusServiceHandlerAttribute>() ??
                 throw new ArgumentException("Missing NexusServiceHandler attribute");
             var serviceDef = ServiceDefinition.FromType(handlerAttr.ServiceType);
 
-            // Collect all methods recursively
+            // Collect all methods recursively, keyed by method name, keeping only those marked as
+            // operation handlers
             var methods = new List<MethodInfo>();
             CollectTypeMethods(instance.GetType(), methods);
-
-            // Collect handlers from the method list
-            var opHandlers = new Dictionary<string, IOperationHandler<object?, object?>>();
+            var handlerMethods = new Dictionary<string, MethodInfo>();
             foreach (var method in methods)
             {
-                // Only care about ones with operation attribute
                 if (method.GetCustomAttribute<NexusOperationHandlerAttribute>() == null)
                 {
                     continue;
                 }
+                if (handlerMethods.ContainsKey(method.Name))
+                {
+                    throw new ArgumentException($"Duplicate operation handler named {method.Name}");
+                }
+                handlerMethods[method.Name] = method;
+            }
+
+            // Build a handler for each defined operation by finding the method whose name matches
+            // the operation's interface method name, consuming it as we go
+            var opHandlers = new Dictionary<string, IOperationHandler<object?, object?>>();
+            foreach (var opDef in serviceDef.Operations.Values)
+            {
+                if (opDef.MethodInfo?.Name is not { } methodName ||
+                    !handlerMethods.TryGetValue(methodName, out var method))
+                {
+                    foreach (var ext in methodExtensions)
+                    {
+                        var handler = ext.Extract(instance, opDef);
+                        if (handler != null)
+                        {
+                            opHandlers[opDef.Name] = handler;
+                            continue;
+                        }
+                    }
+                    continue;
+                }
+
+                handlerMethods.Remove(methodName);
                 try
                 {
-                    AddOperationHandler(serviceDef, instance, method, opHandlers);
+                    AddOperationHandler(opDef, instance, method, opHandlers);
                 }
                 catch (Exception e)
                 {
@@ -92,11 +129,19 @@ namespace NexusRpc.Handlers
                 }
             }
 
+            // Any handler methods left unconsumed do not correspond to a defined operation
+            if (handlerMethods.Count > 0)
+            {
+                throw new ArgumentException(
+                    "No matching NexusOperation on the service interface for handler method(s): " +
+                    $"'{string.Join("', '", handlerMethods.Keys)}'");
+            }
+
             return new(serviceDef, opHandlers);
         }
 
         private static void AddOperationHandler(
-            ServiceDefinition serviceDef,
+            OperationDefinition opDef,
             object instance,
             MethodInfo method,
             Dictionary<string, IOperationHandler<object?, object?>> opHandlers)
@@ -114,10 +159,6 @@ namespace NexusRpc.Handlers
             {
                 throw new ArgumentException("Must be public");
             }
-
-            // Find definition by the method name
-            var opDef = serviceDef.Operations.Values.FirstOrDefault(o => o.MethodInfo?.Name == method.Name) ??
-                throw new ArgumentException("No matching NexusOperation on the service interface");
 
             // Check return
             var goodReturn = false;
